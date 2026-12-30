@@ -242,8 +242,8 @@ FONT 9, "Segoe UI", 0, 0, 0x0
 BEGIN
     DEFPUSHBUTTON   "OK",IDOK,72,57,46,14
     ICON            IDR_MAINFRAME,IDC_STATIC,7,7,20,20
-    CTEXT           "ETW Studio v0.5",IDC_VERSION,41,7,114,13
-    CTEXT           "ETW Studio v0.5",IDC_COPYRIGHT,41,22,114,13
+    CTEXT           "ETW Studio v0.6",IDC_VERSION,41,7,114,13
+    CTEXT           "ETW Studio v0.6",IDC_COPYRIGHT,41,22,114,13
     CONTROL         "<a>https://github.com/zodiacon/ETWStudio</a>",IDC_LINK,
                     "SysLink",WS_TABSTOP,31,38,132,14
 END
@@ -566,8 +566,8 @@ END
 //
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,5,0,0
- PRODUCTVERSION 0,5,0,0
+ FILEVERSION 0,6,0,0
+ PRODUCTVERSION 0,6,0,0
  FILEFLAGSMASK 0x3fL
 #ifdef _DEBUG
  FILEFLAGS 0x1L
@@ -584,12 +584,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Scorpio Software"
             VALUE "FileDescription", "ETW Studio"
-            VALUE "FileVersion", "0.5.0.0"
+            VALUE "FileVersion", "0.6.0.0"
             VALUE "InternalName", "ETWStudio"
             VALUE "LegalCopyright", "©2021-2026 Pavel Yosifovich"
             VALUE "OriginalFilename", "ETWStudio.exe"
             VALUE "ProductName", "ETW Studio"
-            VALUE "ProductVersion", "0.5.0.0"
+            VALUE "ProductVersion", "0.6.0.0"
         END
     END
     BLOCK "VarFileInfo"
@@ -750,7 +750,7 @@ END
 STRINGTABLE
 BEGIN
     IDR_MAINFRAME           "ETW Studio"
-    IDS_TITLE               "ETW Studio v0.5"
+    IDS_TITLE               "ETW Studio v0.6"
 END
 
 STRINGTABLE
