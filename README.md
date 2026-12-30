@@ -15,7 +15,7 @@ A Windows GUI tool for capturing and browsing [Event Tracing for Windows (ETW)](
 - **Event grid**: a virtual list that handles millions of events, with sortable columns, a property summary column and a properties view per event (all properties, arrays and structs included, plus the call stack).
 - **Filters** on standard fields (process, thread, event ID, level, provider, ...) or any event property; include/exclude rules, saved to `.etwfilter` files, optionally re-applied to events already captured.
 - **Export** to CSV (the displayed columns) or JSON (all event data, properties and stacks).
-- **Registered providers** view, and a view of the trace sessions running on the system.
+- **Registered providers** view, with a box that filters the list by name or GUID, and a view of the trace sessions running on the system.
 - Dark mode.
 
 ## Requirements
