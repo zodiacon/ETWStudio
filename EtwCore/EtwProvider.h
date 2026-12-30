@@ -6,6 +6,7 @@
 #include <memory>
 #include <unordered_map>
 #include <span>
+#include <stop_token>
 
 enum class EtwSchemaSource {
 	Xml = 0,
@@ -90,8 +91,13 @@ public:
 	std::vector<EVENT_DESCRIPTOR> const& GetProviderEvents() const;
 	EtwEventInfo const& EventInfo(const EVENT_DESCRIPTOR& desc) const;
 	int32_t EventCount() const;
-	// computes and caches EventCount() for all providers, in parallel
-	static void LoadEventCounts(std::span<const EtwProvider> providers);
+	// true if EventCount() is cached, so that calling it is cheap
+	bool IsEventCountCached() const;
+	// caches a count computed on another copy of this provider
+	void CacheEventCount(int32_t count) const;
+	// computes and caches EventCount() for all providers, in parallel. A stop request skips
+	// the providers not started yet
+	static void LoadEventCounts(std::span<const EtwProvider> providers, std::stop_token stop = {});
 
 	std::vector<EtwFieldInfo> FieldInfo(EtwFieldType type) const;
 

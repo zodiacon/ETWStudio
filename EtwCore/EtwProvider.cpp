@@ -3,6 +3,8 @@
 #include <memory>
 #include <algorithm>
 #include <execution>
+#include <map>
+#include <mutex>
 #include <assert.h>
 #include "WMIHelper.h"
 #include <wil\com.h>
@@ -140,12 +142,23 @@ PROVIDER_EVENT_INFO const* EtwProvider::EnumManifestEvents() const {
 	return error == ERROR_SUCCESS ? reinterpret_cast<PROVIDER_EVENT_INFO const*>(buffer.data()) : nullptr;
 }
 
-void EtwProvider::LoadEventCounts(std::span<const EtwProvider> providers) {
+bool EtwProvider::IsEventCountCached() const {
+	return m_EventCount >= 0;
+}
+
+void EtwProvider::CacheEventCount(int32_t count) const {
+	if (m_EventCount < 0)
+		m_EventCount = count;
+}
+
+void EtwProvider::LoadEventCounts(std::span<const EtwProvider> providers, std::stop_token stop) {
 	//
 	// each provider only touches its own cached state, so this is safe to run in parallel.
 	// MOF providers go through WMI (BuildMofSchema), which needs COM on the worker thread.
 	//
-	std::for_each(std::execution::par, providers.begin(), providers.end(), [](auto const& p) {
+	std::for_each(std::execution::par, providers.begin(), providers.end(), [&stop](auto const& p) {
+		if (stop.stop_requested())
+			return;
 		if (p.SchemaSource() == EtwSchemaSource::Mof) {
 			// RPC_E_CHANGED_MODE means COM is already initialized on this thread - fine to use
 			auto hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -565,6 +578,40 @@ namespace {
 		}
 		return events;
 	}
+
+	struct GuidLess {
+		bool operator()(GUID const& g1, GUID const& g2) const {
+			return memcmp(&g1, &g2, sizeof(GUID)) < 0;
+		}
+	};
+
+	//
+	// returns the name of the provider's class: the direct subclass of EventTrace whose Guid
+	// qualifier matches. The subclasses are enumerated once per process, since that's slow and
+	// most MOF providers have no class at all. Empty if there is none.
+	//
+	std::wstring FindMofProviderClass(GUID const& guid) {
+		static std::mutex lock;
+		static std::map<GUID, std::wstring, GuidLess> classes;
+
+		std::lock_guard locker(lock);
+		if (classes.empty()) {		// also after a failure, which is retried
+			wil::com_ptr<IWbemServices> spWmi;
+			WMIHelper::Init(nullptr, L"root\\WMI", spWmi.put());
+			if (!spWmi)
+				return L"";
+
+			for (auto& mc : EnumSubClasses(spWmi.get(), L"EventTrace")) {
+				wil::com_ptr<IWbemQualifierSet> spQualifiers;
+				mc.Object->GetQualifierSet(spQualifiers.put());
+				GUID classGuid;
+				if (SUCCEEDED(::CLSIDFromString(GetStringQualifier(spQualifiers.get(), L"Guid").c_str(), &classGuid)))
+					classes.emplace(classGuid, mc.Name);	// the first one wins
+			}
+		}
+		auto it = classes.find(guid);
+		return it == classes.end() ? L"" : it->second;
+	}
 }
 
 bool EtwProvider::BuildMofSchema() const {
@@ -574,25 +621,13 @@ bool EtwProvider::BuildMofSchema() const {
 	m_MofSchemaBuilt = true;
 	m_EventCount = 0;
 
+	auto providerClass = FindMofProviderClass(m_Guid);
+	if (providerClass.empty())
+		return false;
+
 	wil::com_ptr<IWbemServices> spWmi;
 	WMIHelper::Init(nullptr, L"root\\WMI", spWmi.put());
 	if (!spWmi)
-		return false;
-
-	//
-	// the provider class is the direct subclass of EventTrace whose Guid qualifier
-	// matches us. StringFromGUID2 and the MOF qualifier both use the braced form.
-	//
-	std::wstring providerClass;
-	for (auto& mc : EnumSubClasses(spWmi.get(), L"EventTrace")) {
-		wil::com_ptr<IWbemQualifierSet> spQualifiers;
-		mc.Object->GetQualifierSet(spQualifiers.put());
-		if (_wcsicmp(GetStringQualifier(spQualifiers.get(), L"Guid").c_str(), m_GuidString.c_str()) == 0) {
-			providerClass = mc.Name;
-			break;
-		}
-	}
-	if (providerClass.empty())
 		return false;
 
 	std::vector<MofEvent> events;

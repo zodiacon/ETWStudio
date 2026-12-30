@@ -19,23 +19,62 @@ BOOL CProvidersView::PreTranslateMessage(MSG* pMsg) {
 }
 
 void CProvidersView::InitProviderList() {
-	CWaitCursor wait;
+	Frame()->SetStatusText(3, L"Loading providers...");
 
-	m_Providers = EtwProvider::EnumProviders();
-	m_ProviderList.SetItemCount((int)m_Providers.size());
+	// enumerating takes up to a second and counting the events a few more, so the list
+	// is filled in later, and its Events column after that
+	m_LoadThread = std::jthread([this, hWnd = m_hWnd](std::stop_token stop) {
+		// the MOF providers come from WMI
+		auto hr = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+		m_CountedProviders = EtwProvider::EnumProviders();
+		m_LoadedProviders = m_CountedProviders;
+		if (!stop.stop_requested())
+			::PostMessage(hWnd, WM_PROVIDERS_READY, 0, 0);
+
+		EtwProvider::LoadEventCounts(m_CountedProviders, stop);
+		if (!stop.stop_requested())
+			::PostMessage(hWnd, WM_EVENT_COUNTS_READY, 0, 0);
+		if (SUCCEEDED(hr))
+			::CoUninitialize();
+	});
+}
+
+LRESULT CProvidersView::OnProvidersReady(UINT, WPARAM, LPARAM, BOOL&) {
+	m_Providers.Set(std::move(m_LoadedProviders));
+	ApplyFilter();		// a filter or a sort column may have been set already
+	return 0;
+}
+
+void CProvidersView::FinishEventCounts() {
+	if (!m_LoadThread.joinable())
+		return;
+
+	CWaitCursor wait;
+	m_LoadThread.join();
+	auto& providers = m_Providers.GetRealAll();
+	for (size_t i = 0; i < providers.size(); i++)
+		providers[i].CacheEventCount(m_CountedProviders[i].EventCount());
+	m_CountedProviders = {};
+	m_ProviderList.Invalidate(FALSE);
+}
+
+LRESULT CProvidersView::OnEventCountsReady(UINT, WPARAM, LPARAM, BOOL&) {
+	FinishEventCounts();
+	return 0;
 }
 
 LRESULT CProvidersView::OnCreate(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lParam*/, BOOL& /*bHandled*/) {
 	m_hWndClient = m_Splitter.Create(m_hWnd, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN);
 	m_HSplitter.Create(m_Splitter, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN);
 	m_EventList.Create(m_HSplitter, rcDefault, nullptr,
-		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | LVS_OWNERDATA | LVS_REPORT | LVS_SINGLESEL, 0, IDC_EVENTLIST);
+		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | LVS_OWNERDATA | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL, 0, IDC_EVENTLIST);
 	m_EventList.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP | LVS_EX_HEADERDRAGDROP | LVS_EX_SUBITEMIMAGES);
 	m_PropList.Create(m_HSplitter, rcDefault, nullptr,
-		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_OWNERDATA | LVS_REPORT, 0, IDC_PROPLIST);
+		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_OWNERDATA | LVS_REPORT | LVS_SHOWSELALWAYS, 0, IDC_PROPLIST);
 	m_PropList.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
-	m_ProviderList.Create(m_Splitter, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS |
-		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_OWNERDATA | LVS_REPORT | LVS_SINGLESEL, 0, IDC_PROVIDERLIST);
+	m_ProviderPane.Create(m_Splitter, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+	m_ProviderList.Create(m_ProviderPane, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS |
+		WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | LVS_OWNERDATA | LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SINGLESEL, 0, IDC_PROVIDERLIST);
 	m_ProviderList.SetExtendedListViewStyle(LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
 
 	auto cm = GetColumnManager(m_ProviderList);
@@ -57,11 +96,13 @@ LRESULT CProvidersView::OnCreate(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lPar
 	cm->AddColumn(L"Channel", 0, 150, ColumnType::ChannelName);
 	cm->AddColumn(L"GUID", 0, 250, ColumnType::Guid);
 
-	m_QuickFind.Create(this, 2, m_EventList, rcDefault, L"", WS_CHILD | WS_BORDER, 0, 123);
-	m_QuickFind.SetLimitText(20);
-	m_QuickFind.SetFont(m_EventList.GetFont());
-	m_QuickFind.SetWatermark(L"Type to filter (Ctrl+Q)");
-	//m_QuickFind.SetHotKey(MOD_CONTROL, 'Q');
+	// a plain edit, subclassed: the dark mode doesn't know ATL's class
+	CEdit edit;
+	edit.Create(m_ProviderPane, rcDefault, nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_BORDER | ES_AUTOHSCROLL, 0, FilterId);
+	m_Filter.SubclassWindow(edit);
+	m_Filter.SetFont(m_ProviderList.GetFont());
+	m_Filter.SetWatermark(L"Filter by name or GUID (Ctrl+Q)");
+	m_ProviderPane.SetControls(m_Filter, m_ProviderList);
 
 	{
 		CImageList images;
@@ -90,7 +131,7 @@ LRESULT CProvidersView::OnCreate(UINT /*uMsg*/, WPARAM /*wParam*/, LPARAM /*lPar
 	cm->AddColumn(L"In Type", 0, 120, ColumnType::InType);
 	cm->AddColumn(L"Out Type", 0, 120, ColumnType::OutType);
 
-	m_Splitter.SetSplitterPanes(m_ProviderList, m_HSplitter);
+	m_Splitter.SetSplitterPanes(m_ProviderPane, m_HSplitter);
 	m_Splitter.SetSplitterPosPct(35);
 	m_HSplitter.SetSplitterPanes(m_EventList, m_PropList);
 	m_HSplitter.SetSinglePaneMode(0);
@@ -112,6 +153,8 @@ LRESULT CProvidersView::OnUpdateFont(UINT, WPARAM wParam, LPARAM, BOOL&) {
 	m_ProviderList.SetFont(hFont);
 	m_EventList.SetFont(hFont);
 	m_PropList.SetFont(hFont);
+	m_Filter.SetFont(m_ProviderList.GetFont());
+	m_ProviderPane.UpdateLayout();
 	return 0;
 }
 
@@ -121,16 +164,87 @@ LRESULT CProvidersView::OnSetFocus(UINT, WPARAM, LPARAM, BOOL&) {
 }
 
 LRESULT CProvidersView::OnQuickFind(WORD, WORD, HWND, BOOL&) {
-	if (m_QuickFind.IsWindowVisible() && ::GetFocus() == m_QuickFind)
-		m_QuickFind.ShowWindow(SW_HIDE);
-	else {
-		CRect rc;
-		m_EventList.GetClientRect(&rc);
-		m_QuickFind.MoveWindow(rc.right - 150, rc.top + 40, 130, 25);
-		m_QuickFind.ShowWindow(SW_SHOW);
-		m_QuickFind.SetFocus();
+	if (::GetFocus() == m_Filter)
+		m_ProviderList.SetFocus();
+	else
+		m_Filter.SetFocus();
+	return 0;
+}
+
+LRESULT CProvidersView::OnFilterNotify(WORD code, WORD, HWND, BOOL&) {
+	switch (code) {
+		case EN_CHANGE:		// any change (also pasting and Del, which EN_DELAYCHANGE misses); filtering is quick
+			ApplyFilter();
+			break;
+		case CProviderFilterEdit::GoToList:
+			if (m_ProviderList.GetSelectedIndex() < 0 && m_Providers.size() > 0)
+				m_ProviderList.SelectItem(0);
+			m_ProviderList.SetFocus();
+			break;
+		case EN_SETFOCUS:	// a disabled menu item disables its accelerator (Ctrl+C) too
+			Frame()->UI().UIEnable(ID_EDIT_COPY, true);
+			break;
+		case EN_KILLFOCUS:
+			Frame()->UI().UIEnable(ID_EDIT_COPY, false);
+			break;
 	}
 	return 0;
+}
+
+LRESULT CProvidersView::OnEditCommand(WORD, WORD id, HWND, BOOL& handled) {
+	// the frame's accelerators take these keys before the filter box gets them
+	if (::GetFocus() != m_Filter) {
+		handled = FALSE;
+		return 0;
+	}
+	switch (id) {
+		case ID_EDIT_COPY: m_Filter.Copy(); break;
+		case ID_EDIT_CUT: m_Filter.Cut(); break;
+		case ID_EDIT_PASTE: m_Filter.Paste(); break;
+		case ID_EDIT_UNDO: m_Filter.Undo(); break;
+	}
+	return 0;
+}
+
+void CProvidersView::ApplyFilter() {
+	CString text;
+	m_Filter.GetWindowText(text);
+	text.Trim();
+
+	// filtering and sorting only touch indices: the providers stay where they are
+	int index = m_ProviderList.GetSelectedIndex();
+	auto selected = index >= 0 ? &m_Providers[index] : nullptr;
+
+	if (text.IsEmpty())
+		m_Providers.Filter(nullptr);
+	else
+		m_Providers.Filter([text](auto& provider, size_t) {
+			return ::StrStrIW(provider.Name().c_str(), text) || ::StrStrIW(provider.GuidAsString().c_str(), text);
+		});
+	Sort(m_ProviderList);
+
+	index = -1;
+	for (int i = 0; selected && i < (int)m_Providers.size(); i++) {
+		if (&m_Providers[i] == selected) {
+			index = i;
+			break;
+		}
+	}
+
+	m_Filtering = true;
+	m_ProviderList.SetItemState(-1, 0, LVIS_SELECTED | LVIS_FOCUSED);
+	m_ProviderList.SetItemCount((int)m_Providers.size());
+	if (index >= 0)
+		m_ProviderList.SelectItem(index);		// still shown: its events stay as they are
+	m_Filtering = false;
+
+	if (index < 0) {
+		m_Events.clear();
+		m_EventList.SetItemCount(0);
+		m_HSplitter.SetSinglePaneMode(0);
+	}
+	Frame()->SetStatusText(3, text.IsEmpty() ? L"" :
+		std::format(L"{} of {} providers", m_Providers.size(), m_Providers.TotalSize()).c_str());
 }
 
 LRESULT CProvidersView::OnActivate(UINT, WPARAM active, LPARAM, BOOL&) {
@@ -140,6 +254,9 @@ LRESULT CProvidersView::OnActivate(UINT, WPARAM active, LPARAM, BOOL&) {
 }
 
 LRESULT CProvidersView::OnFileSave(WORD, WORD, HWND, BOOL&) {
+	if (m_Providers.TotalSize() == 0)		// still loading
+		return 0;
+
 	COMDLG_FILTERSPEC types[] = {
 		{ L"CSV Files", L"*.csv" },
 		{ L"JSON Files", L"*.json" },
@@ -157,11 +274,16 @@ LRESULT CProvidersView::OnFileSave(WORD, WORD, HWND, BOOL&) {
 	if (custom) {
 		custom->StartVisualGroup(ScopeGroupId, L"Export:");
 		custom->AddRadioButtonList(ScopeId);
-		custom->AddControlItem(ScopeId, (DWORD)ExportScope::ProviderList, L"Provider list");
+		// the filter applies to what's exported
+		auto count = m_Providers.size();
+		custom->AddControlItem(ScopeId, (DWORD)ExportScope::ProviderList,
+			IsFiltered() ? std::format(L"Provider list ({} shown)", count).c_str() : L"Provider list");
 		if (selected >= 0)
 			custom->AddControlItem(ScopeId, (DWORD)ExportScope::SelectedProvider,
 				std::format(L"Events of {}", m_Providers[selected].Name()).c_str());
-		custom->AddControlItem(ScopeId, (DWORD)ExportScope::Catalog, L"All providers with their events (may take a while)");
+		custom->AddControlItem(ScopeId, (DWORD)ExportScope::Catalog, IsFiltered() ?
+			std::format(L"The {} shown providers with their events (may take a while)", count).c_str() :
+			L"All providers with their events (may take a while)");
 		custom->SetSelectedControlItem(ScopeId, (DWORD)scope);
 		custom->EndVisualGroup();
 	}
@@ -216,7 +338,7 @@ CProgressDlg::Result CProvidersView::DoSave(PCWSTR path, ExportScope scope, bool
 		total = events.size();
 	}
 	else {
-		providers = m_Providers;
+		providers = m_Providers.GetItems();
 		total = providers.size();
 	}
 
@@ -252,27 +374,6 @@ CProgressDlg::Result CProvidersView::DoSave(PCWSTR path, ExportScope scope, bool
 	return result;
 }
 
-LRESULT CProvidersView::OnSize(UINT, WPARAM, LPARAM, BOOL& handled) {
-	if (m_QuickFind.IsWindowVisible()) {
-		CRect rc;
-		m_EventList.GetClientRect(&rc);
-		m_QuickFind.MoveWindow(rc.right - 150, rc.top + 40, 130, 25);
-	}
-	handled = FALSE;
-	return 0;
-}
-
-LRESULT CProvidersView::OnQuickEditChar(UINT, WPARAM wp, LPARAM lp, BOOL& handled) {
-	LRESULT result = 0;
-	if (wp == VK_ESCAPE && m_QuickFind.GetWindowTextLength() == 0) {
-		m_QuickFind.ShowWindow(SW_HIDE);
-	}
-	else {
-		handled = m_QuickFind.ProcessWindowMessage(m_QuickFind, WM_CHAR, wp, lp, result);
-	}
-	return result;
-}
-
 CString CProvidersView::GetColumnText(HWND h, int row, int col) const {
 	if (h == m_PropList)
 		return GetPropertyText(row, col);
@@ -285,7 +386,9 @@ CString CProvidersView::GetColumnText(HWND h, int row, int col) const {
 			case ColumnType::Name: return item.Name().c_str();
 			case ColumnType::Guid: return item.GuidAsString().c_str();
 			case ColumnType::Type: return item.SchemaSource() == EtwSchemaSource::Mof ? L"MOF" : L"XML";
-			case ColumnType::Count: return std::to_wstring(item.EventCount()).c_str();
+			case ColumnType::Count:
+				// never counted here: it's too slow for painting
+				return item.IsEventCountCached() ? std::to_wstring(item.EventCount()).c_str() : L"";
 		}
 	}
 	else {
@@ -332,12 +435,11 @@ void CProvidersView::DoSort(const SortInfo* si) {
 	auto tag = GetColumnManager(si->hWnd)->GetColumnTag<ColumnType>(si->SortColumn);
 
 	if (si->hWnd == m_ProviderList) {
-		if (tag == ColumnType::Count) {
-			// fill the count cache up front (in parallel), not lazily from inside the comparator
-			CWaitCursor wait;
-			EtwProvider::LoadEventCounts(m_Providers);
-		}
-		std::sort(m_Providers.begin(), m_Providers.end(), [&](const auto& a1, const auto& a2) {
+		if (m_Providers.TotalSize() == 0)
+			return;		// still loading: sorted when they get here
+		if (tag == ColumnType::Count)
+			FinishEventCounts();	// all the counts are needed
+		m_Providers.Sort([&](const auto& a1, const auto& a2) {
 			switch (tag) {
 				case ColumnType::Name: return SortHelper::Sort(a1.Name(), a2.Name(), asc);
 				case ColumnType::Guid: return SortHelper::Sort(a1.GuidAsString(), a2.GuidAsString(), asc);
@@ -401,6 +503,9 @@ int CProvidersView::GetRowImage(HWND h, int row, int col) const {
 }
 
 void CProvidersView::OnStateChanged(HWND h, int from, int to, UINT oldState, UINT newState) {
+	if (m_Filtering && h == m_ProviderList)
+		return;
+
 	if (h == m_EventList && (newState & LVIS_SELECTED) && to == from) {
 		//
 		// get properties of selected event
